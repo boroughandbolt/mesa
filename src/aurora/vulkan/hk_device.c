@@ -1550,7 +1550,8 @@ hk_device_may_alias_memory(const struct hk_device *dev,
        f->sparseResidencyAliased || f->bufferDeviceAddressCaptureReplayEXT)
       return true;
 
-   if (ext->KHR_external_memory_fd || ext->EXT_external_memory_dma_buf)
+   if (ext->KHR_external_memory_fd || ext->EXT_external_memory_dma_buf ||
+       ext->ANDROID_native_buffer)
       return true;
 
    return ext->EXT_external_memory_host &&
@@ -1585,6 +1586,7 @@ hk_device_trace_alias_reasons(const struct hk_device *dev,
                    "bufferDeviceAddressCaptureReplayEXT");
    HK_ALIAS_REASON(ext->KHR_external_memory_fd, "KHR_external_memory_fd");
    HK_ALIAS_REASON(ext->EXT_external_memory_dma_buf, "EXT_external_memory_dma_buf");
+   HK_ALIAS_REASON(ext->ANDROID_native_buffer, "ANDROID_native_buffer");
    HK_ALIAS_REASON(ext->EXT_external_memory_host &&
                       !instance->drirc.misc.host_memory_import_read_only,
                    "EXT_external_memory_host(writable)");

@@ -20,6 +20,7 @@
 #include "util/u_math.h"
 #include "util/u_debug.h"
 #include "vulkan/vulkan_core.h"
+#include "vk_android.h"
 
 #include "agx_bo.h"
 #include "hk_buffer.h"
@@ -1884,11 +1885,9 @@ choose_drm_format_mod(struct hk_device *dev, uint8_t plane_count,
 }
 
 static VkResult
-hk_image_init(struct hk_device *dev, struct hk_image *image,
-              const VkImageCreateInfo *pCreateInfo)
+hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
+                     const VkImageCreateInfo *pCreateInfo)
 {
-   vk_image_init(&dev->vk, &image->vk, pCreateInfo);
-
    /* Choose both plane layouts from the application's usage. Adding SAMPLED
     * for internal MSAA resolves below can otherwise qualify only stencil for
     * transfer compression, which M5 cannot submit alongside plain depth.
@@ -1919,7 +1918,9 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
    image->swapchain_memory =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
       vk_find_struct_const(pCreateInfo->pNext,
-                           IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+                           IMAGE_SWAPCHAIN_CREATE_INFO_KHR) ||
+      vk_image_is_android_native_buffer(&image->vk) ||
+      vk_image_is_android_native_buffer_alias(&image->vk);
 
    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
@@ -1953,8 +1954,31 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
    const struct VkImageDrmFormatModifierExplicitCreateInfoEXT
       *mod_explicit_info = NULL;
+   VkImageDrmFormatModifierExplicitCreateInfoEXT anb_mod_info;
+   VkSubresourceLayout anb_plane_layouts[ARRAY_SIZE(image->planes)];
+   VkImageCreateInfo anb_create_info;
 
-   if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+   /* This section is removed by the optimizer for non-ANDROID builds */
+   if (vk_image_is_android_native_buffer(&image->vk) ||
+       vk_image_is_android_native_buffer_alias(&image->vk)) {
+      VkResult result = vk_android_get_anb_layout(
+         pCreateInfo, &anb_mod_info, anb_plane_layouts,
+         ARRAY_SIZE(anb_plane_layouts));
+      if (result != VK_SUCCESS)
+         return result;
+
+      if (anb_mod_info.drmFormatModifier == DRM_FORMAT_MOD_INVALID)
+         anb_mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+
+      anb_create_info = *pCreateInfo;
+      anb_create_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+      pCreateInfo = &anb_create_info;
+      mod_explicit_info = &anb_mod_info;
+      image->vk.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+      image->vk.external_handle_types |=
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+      image->vk.drm_format_mod = anb_mod_info.drmFormatModifier;
+   } else if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       assert(!image->vk.wsi_legacy_scanout);
       mod_explicit_info = vk_find_struct_const(
          pCreateInfo->pNext,
@@ -2383,34 +2407,38 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
    hk_sync_note_image_destroy(dev, image);
    hk_ax03_image_finish(dev, image);
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (image->vk.anb_memory) {
+      dev->vk.dispatch_table.FreeMemory(hk_device_to_handle(dev),
+                                        image->vk.anb_memory, &dev->vk.alloc);
+      image->vk.anb_memory = VK_NULL_HANDLE;
+   }
+   vk_free2(&dev->vk.alloc, pAllocator,
+            image->vk.android_deferred_create_info);
+   image->vk.android_deferred_create_info = NULL;
+#endif
+
    vk_image_finish(&image->vk);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
-               const VkAllocationCallbacks *pAllocator, VkImage *pImage)
+static VkResult
+hk_image_init(struct hk_device *dev, struct hk_image *image,
+              const VkImageCreateInfo *pCreateInfo)
 {
-   VK_FROM_HANDLE(hk_device, dev, _device);
-   struct hk_physical_device *pdev = hk_device_physical(dev);
-   struct hk_image *image;
+   vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+   return hk_image_init_layout(dev, image, pCreateInfo);
+}
+
+static VkResult
+hk_image_finish_init(struct hk_device *dev, struct hk_image *image,
+                     const VkImageCreateInfo *pCreateInfo)
+{
    VkResult result;
 
-   if (wsi_common_is_swapchain_image(pCreateInfo))
-      return wsi_common_create_swapchain_image(&pdev->wsi_device, pCreateInfo,
-                                               pImage);
-
-   image = vk_zalloc2(&dev->vk.alloc, pAllocator, sizeof(*image), 8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (!image)
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   result = hk_image_init(dev, image, pCreateInfo);
-   if (result == VK_SUCCESS && image->ax03)
+   if (image->ax03) {
       result = hk_ax03_image_create_shadow(dev, image);
-   if (result != VK_SUCCESS) {
-      hk_image_finish(dev, image, pAllocator);
-      vk_free2(&dev->vk.alloc, pAllocator, image);
-      return result;
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    /* Frame anatomy profiler: the compression decision for every image large
@@ -2455,11 +2483,8 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       result = hk_image_plane_alloc_vma(dev, &image->planes[plane],
                                         image->vk.create_flags,
                                         replay_info ? &replay : NULL, plane);
-      if (result != VK_SUCCESS) {
-         hk_image_finish(dev, image, pAllocator);
-         vk_free2(&dev->vk.alloc, pAllocator, image);
+      if (result != VK_SUCCESS)
          return result;
-      }
    }
 
    if (image->g17p_storage_decomp)
@@ -2467,7 +2492,7 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
 
    if (((image->vk.usage | image->vk.stencil_usage) &
         (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
-       (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
+       (image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
         image->planes[0].layout.tiling == AIL_TILING_LINEAR)) {
       const bool conservative_untracked =
          (image->vk.create_flags &
@@ -2492,9 +2517,66 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
           VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
           VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) != 0 ||
         image->vk.external_handle_types != 0 ||
-        pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL)) {
+        image->vk.tiling != VK_IMAGE_TILING_OPTIMAL)) {
       image->tracked_untracked_non2d = true;
       p_atomic_inc(&dev->live_untracked_non2d_images);
+   }
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
+               const VkAllocationCallbacks *pAllocator, VkImage *pImage)
+{
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   struct hk_image *image;
+   VkResult result;
+
+   if (wsi_common_is_swapchain_image(pCreateInfo))
+      return wsi_common_create_swapchain_image(&pdev->wsi_device, pCreateInfo,
+                                               pImage);
+
+   image = vk_zalloc2(&dev->vk.alloc, pAllocator, sizeof(*image), 8,
+                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!image)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+
+   /* This section is removed by the optimizer for non-ANDROID builds */
+   if (vk_image_is_android_native_buffer_alias(&image->vk)) {
+      result = vk_android_init_deferred_image(&dev->vk, &image->vk,
+                                              pCreateInfo, pAllocator);
+      if (result != VK_SUCCESS) {
+         hk_image_finish(dev, image, pAllocator);
+         vk_free2(&dev->vk.alloc, pAllocator, image);
+         return result;
+      }
+
+      *pImage = hk_image_to_handle(image);
+      return VK_SUCCESS;
+   }
+
+   result = hk_image_init_layout(dev, image, pCreateInfo);
+   if (result == VK_SUCCESS)
+      result = hk_image_finish_init(dev, image, pCreateInfo);
+   if (result != VK_SUCCESS) {
+      hk_image_finish(dev, image, pAllocator);
+      vk_free2(&dev->vk.alloc, pAllocator, image);
+      return result;
+   }
+
+   /* This section is removed by the optimizer for non-ANDROID builds */
+   if (vk_image_is_android_native_buffer(&image->vk)) {
+      result = vk_android_import_anb(&dev->vk, pCreateInfo, &dev->vk.alloc,
+                                     &image->vk);
+      if (result != VK_SUCCESS) {
+         hk_image_finish(dev, image, pAllocator);
+         vk_free2(&dev->vk.alloc, pAllocator, image);
+         return result;
+      }
    }
 
    *pImage = hk_image_to_handle(image);
@@ -2964,6 +3046,40 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
    for (uint32_t i = 0; i < bindInfoCount; ++i) {
       VK_FROM_HANDLE(hk_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(hk_image, image, pBindInfos[i].image);
+      uint64_t offset_B = pBindInfos[i].memoryOffset;
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      const VkNativeBufferANDROID *anb_info =
+         vk_find_struct_const(pBindInfos[i].pNext, NATIVE_BUFFER_ANDROID);
+      if (vk_image_is_android_native_buffer_alias(&image->vk)) {
+         assert(anb_info != NULL && anb_info->handle != NULL);
+         assert(mem == NULL && image->vk.android_deferred_create_info != NULL);
+
+         VkImageCreateInfo *deferred = image->vk.android_deferred_create_info;
+         VkNativeBufferANDROID local_anb = *anb_info;
+         local_anb.pNext = deferred->pNext;
+         deferred->pNext = &local_anb;
+
+         VkResult result = hk_image_init_layout(dev, image, deferred);
+         if (result == VK_SUCCESS)
+            result = hk_image_finish_init(dev, image, deferred);
+         deferred->pNext = local_anb.pNext;
+         if (result != VK_SUCCESS)
+            return result;
+
+         result = vk_android_import_anb_memory(&dev->vk, &image->vk, anb_info,
+                                               &dev->vk.alloc);
+         if (result != VK_SUCCESS)
+            return result;
+
+         mem = hk_device_memory_from_handle(image->vk.anb_memory);
+         offset_B = 0;
+      } else if (anb_info != NULL && anb_info->handle != NULL) {
+         /* The actual bind already happened at the end of hk_CreateImage(). */
+         assert(mem == NULL && image->vk.anb_memory != VK_NULL_HANDLE);
+         continue;
+      }
+#endif
 
       /* Ignore this struct on Android, we cannot access swapchain structures
        * there. */
@@ -2989,7 +3105,6 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
          if (image->vk.create_flags & promote_flags)
             hk_device_memory_promote_alias_fd(dev, mem);
       }
-      const uint64_t offset_B = pBindInfos[i].memoryOffset;
       if (image->disjoint) {
          const VkBindImagePlaneMemoryInfo *plane_info = vk_find_struct_const(
             pBindInfos[i].pNext, BIND_IMAGE_PLANE_MEMORY_INFO);
